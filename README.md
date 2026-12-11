@@ -1,93 +1,84 @@
-# webrecon.py
+# WebRecon
 
-Practical web enumeration tool for lab / CTF / bug bounty use. Only run this
-against targets you own or are explicitly authorized to test.
+Validated web enumeration for **authorized** targets only (your own lab, CTF, bug-bounty scope, or a
+written pentest scope). It orchestrates feroxbuster, ffuf and gobuster, then *re-checks every hit*
+so the report contains evidence, not raw tool noise.
 
-## Tool roles (deliberately non-overlapping)
+```
+ _       __     __    ____
+| |     / /__  / /_  / __ \___  _________  ____
+| | /| / / _ \/ __ \/ /_/ / _ \/ ___/ __ \/ __ \
+| |/ |/ /  __/ /_/ / _, _/  __/ /__/ /_/ / / / /
+|__/|__/\___/_.___/_/ |_|\___/\___/\____/_/ /_/
+```
 
-| Tool        | Purpose                                                             |
-|-------------|----------------------------------------------------------------------|
-| feroxbuster | Recursive directory/file brute-forcing on the target (raft wordlist) |
-| ffuf        | Subdomain enumeration via HTTP Host-header fuzzing, auto-calibrated against wildcard vhosts |
-| gobuster    | Subdomain enumeration via **DNS mode** (direct resolver lookups) — a different technique from ffuf, so it catches different results |
+## How it works
 
-If you actually wanted gobuster doing directory busting instead of DNS subdomain
-enumeration, that's a quick change — ask and I'll adjust it.
+| Stage | What happens |
+|---|---|
+| Tool check | Verifies feroxbuster / ffuf / gobuster / dig / whatweb and offers to install what's missing; downloads the needed SecLists files if SecLists isn't installed. |
+| Calibration | Requests random non-existent paths to learn the site's "not found" behaviour (real 404, soft-404, catch-all redirect, SPA). |
+| Content discovery | feroxbuster (recursive). **Every hit is re-requested** and compared with the baseline: soft-404s, unstable hits and 404s are rejected. |
+| Exposure checks | Probes `/.git/HEAD`, `/.env`, backups, phpinfo, directory listings, `robots.txt` (+ the paths it lists), actuator, swagger, etc. A finding needs **content proof** (e.g. `ref: refs/` in `.git/HEAD`); a bare 200 never counts. |
+| Subdomains | **gobuster dns** (resolver based) and **ffuf vhost** (`Host: FUZZ.domain`, a genuinely different technique). Wildcard DNS is detected; each candidate is DNS-resolved and vhost-checked against a baseline. |
+| DNS recon | NS / MX / TXT and a zone-transfer attempt (needs `dig`). |
+| Fingerprint | Scored technology detection (headers, cookies, markup) **verified by active probes** (wp-login.php, /administrator/, Tomcat manager, ...). Unverified weak signals fall back to "Custom / Unidentified". |
+| Hygiene | Missing security headers, version disclosure, cookie flags, TLS certificate validity. |
 
-## Output
+Subdomain confidence: **confirmed** = resolves in DNS (non-wildcard IP), **probable** = distinct vhost
+response but no DNS record (add to your hosts file), rejected = wildcard/catch-all noise (kept in
+`report.json` for audit).
 
-- **Directory/file table**, color-coded:
-  - 🟩 Green = 2xx / 3xx (found)
-  - 🟥 Red = 404 (not found)
-  - 🟨 Yellow = anything else (401/403/500/503/etc. — worth a manual look)
-  - Each row also shows a `Kind` column: `DIR`, `FILE`, or `DIR?` (uncertain —
-    inferred from trailing slash / redirect-to-slash; feroxbuster doesn't
-    always make this unambiguous, so treat `DIR?` as "check manually")
-- **Golden findings**: discovered subdomains, shown separately and in magenta,
-  deduped across ffuf + gobuster with their source(s) noted.
-- **Technology fingerprint**: WordPress / Joomla / Drupal / Jenkins / Tomcat /
-  phpMyAdmin / Magento / Laravel / Django / GitLab / "Custom / Unidentified",
-  based on signature paths found by feroxbuster plus homepage headers and the
-  `<meta name="generator">` tag (requires `requests`, degrades gracefully
-  without it).
-- **Reports saved**: `directories.csv`, `subdomains.csv`, `report.json`, plus
-  raw tool output (`feroxbuster_raw.ndjson`, `ffuf_subdomains.json`,
-  `gobuster_dns_raw.txt`).
+## Install & run
 
-## Requirements
+No Python dependencies (standard library only, Python 3.8+).
 
-- `feroxbuster`, `ffuf`, `gobuster` — all in PATH
-- SecLists recommended at `/usr/share/seclists` (default paths below), or pass
-  your own wordlists
-- `pip install -r requirements.txt` (just `requests`, for tech fingerprinting
-  via homepage fetch; the rest of the tool works without it)
-
-### Default wordlists
-
-- Directory (medium): `/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt`
-- Directory (large): `/usr/share/seclists/Discovery/Web-Content/raft-large-directories.txt`
-- Subdomains: `/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt`
-
-Override any of these with `--dir-wordlist` / `--sub-wordlist` if your install
-path differs or you want a different list entirely.
+```bash
+python3 webrecon.py --check-tools
+python3 webrecon.py -t https://target.tld                 # prompts to install tools/wordlists if needed
+python3 webrecon.py -t https://target.tld --auto-install -y
+```
 
 ## Usage
 
 ```bash
-# Basic run, medium wordlist
-python3 webrecon.py -t https://target.tld
-
-# Large wordlist, more threads
 python3 webrecon.py -t https://target.tld --wordlist-size large --threads 100
-
-# Custom wordlists
-python3 webrecon.py -t https://target.tld \
-    --dir-wordlist /path/to/my-dirs.txt \
-    --sub-wordlist /path/to/my-subs.txt
-
-# Directory busting only (skip subdomain enum)
-python3 webrecon.py -t https://target.tld --skip-ffuf --skip-gobuster
-
-# Subdomain enum only (skip feroxbuster)
-python3 webrecon.py -t https://target.tld --skip-feroxbuster
+python3 webrecon.py -t http://10.10.10.5 --domain target.htb          # IP target: give the domain for vhost/sub enum
+python3 webrecon.py -t https://target.tld --skip-ffuf --skip-gobuster # directories only
+python3 webrecon.py -t https://target.tld --skip-feroxbuster          # subdomains only
+python3 webrecon.py -t https://target.tld -H "Authorization: Bearer X" --cookie "sid=abc" --proxy http://127.0.0.1:8080
+python3 webrecon.py -t https://target.tld --rate-limit 50 --whatweb
 ```
 
-## Notes / tuning
+| Option | Purpose |
+|---|---|
+| `-t` | Target URL (`https://host`, `http://ip:port`, may include a base path) |
+| `--domain` | Base domain for subdomain/vhost enumeration (required when `-t` is an IP) |
+| `--dir-wordlist`, `--sub-wordlist`, `--wordlist-size` | Wordlists (SecLists auto-located or downloaded) |
+| `--extensions`, `--threads`, `--depth`, `--rate-limit`, `--timeout` | Scan tuning |
+| `-H`, `--cookie`, `--user-agent`, `--proxy` | Authenticated scans / Burp / ZAP |
+| `--resolver host[:port]` | Custom DNS resolver for subdomain work |
+| `--no-validate`, `--max-validate N` | Control the validation stage (leave it on) |
+| `--whatweb` | Add whatweb to the fingerprint |
+| `--check-tools`, `--auto-install`, `--no-install` | Tool/wordlist management |
+| `-y` | Confirm authorization non-interactively |
 
-- `ffuf -ac` (auto-calibration) filters out wildcard-DNS false positives
-  automatically — if a target has `*.domain.tld` resolving to a catch-all
-  page, ffuf detects and filters that pattern instead of reporting every
-  single fuzzed word as a "found" subdomain.
-- `gobuster dns` only reports subdomains that **actually resolve**, so it
-  won't find Host-header-only internal vhosts that ffuf's HTTP-based
-  approach can catch (and vice versa — ffuf needs the vhost to actually
-  respond over HTTP, while gobuster just needs DNS to resolve).
-- The `Kind` (DIR/FILE) heuristic is based on trailing slashes and redirect
-  targets; it's a best-effort signal, not a guarantee — feroxbuster's own
-  recursion already re-scans anything it treats as a directory, so deeper
-  hidden content under a `DIR` entry should already show up as its own rows.
-- Technology detection is signature + header + meta-tag based, scored per
-  CMS; ties or low signal fall back to "Custom / Unidentified" rather than
-  guessing.
-- Add more CMS signatures by editing the `CMS_SIGNATURES` dict near the top
-  of the script.
+## Output
+
+```
+webrecon_<target>_<timestamp>/
+├── summary.md        # validated summary: baseline, counts, tech, findings, paths, subdomains, next steps
+├── report.json       # everything incl. rejected hits with the reason (audit trail)
+├── directories.csv   # validated paths (status, kind, length, title)
+├── subdomains.csv    # kept subdomains with IPs, HTTP result, sources, confidence
+├── findings.csv
+└── feroxbuster_raw.ndjson  ffuf_vhosts.json  gobuster_dns_raw.txt  whatweb.json
+```
+
+Console colours: green = 2xx/3xx, yellow = 401/403/5xx (worth a manual look), red = 404.
+
+## Notes
+
+- Only test targets you own or are explicitly authorized to test.
+- feroxbuster 2.x needs `--output`/`--silent` with `--json`; this version handles that for you.
+- A "validated" path means it was re-requested and differs from the not-found baseline, not that it is exploitable.
